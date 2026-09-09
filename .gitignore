@@ -2,6 +2,11 @@ node_modules
 dist
 .DS_Store
 .env
+# Timestamped .env backups. Plain `.env` above does not cover these, and they contain
+# the Discord bot token — an untracked .env.bak is one `git add -A` away from being
+# published.
+.env.bak*
+.env.*.bak
 *.log
 pnpm-lock.yaml
 
