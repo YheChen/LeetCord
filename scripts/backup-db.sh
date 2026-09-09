@@ -44,9 +44,10 @@ fail() {
 command -v sqlite3 >/dev/null 2>&1 ||
   fail "sqlite3 is not installed (Fedora: dnf install sqlite / Debian: apt install sqlite3)"
 
-# Docker runs the containers as root, so the database file is usually root-owned.
-# If this check fails under cron but works by hand, you are running cron as the wrong
-# user — install the job with `sudo crontab -e` instead of `crontab -e`.
+# Docker creates the database owned by root but world-readable, and this script only
+# reads it, so an ordinary user crontab is sufficient. If the read check below fails
+# under cron but works by hand, the file's permissions have been tightened — run the
+# job from root's crontab instead.
 [ -f "$DB_PATH" ] || fail "database not found at $DB_PATH"
 [ -r "$DB_PATH" ] || fail "cannot read $DB_PATH (permissions — try running as root)"
 

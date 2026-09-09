@@ -77,7 +77,7 @@ When the worker starts, it immediately:
 | Daily completion refresh | Every 10 minutes | Checks linked users for new daily completions. |
 | Completion feed | Every 10 minutes, when new completions are found | Posts `@user just completed today's daily` into configured daily channels. If a user disables completion pings, the post uses their LeetCode username instead of pinging them. |
 | Stats refresh | Every 60 minutes | Pulls fresh LeetCode stats for all verified users. |
-| Weekly leaderboard snapshot | Monday `01:00 UTC` | Computes weekly leaderboard snapshots for all guilds with settings rows. |
+| Weekly leaderboard snapshot | Every 60 minutes, after the stats refresh | Recomputes the weekly snapshot for all guilds with settings rows, replacing the current week's row. Also runs Monday `01:00 UTC` as a boundary safety net. Computing it only on Mondays meant it was built one hour into the week, when every delta is still 0, and then served unchanged all week. |
 
 #### Current implementation note
 
@@ -346,13 +346,15 @@ Run it by hand:
 ./scripts/backup-db.sh
 ```
 
-Install it as a daily cron job at 03:30. The database file is root-owned because the
-containers run as root, so install this under root's crontab (`sudo crontab -e`) —
-a user crontab will fail with a permissions error:
+Install it as a daily cron job at 03:30 with `crontab -e`:
 
 ```cron
-30 3 * * * /home/you/LeetCord/scripts/backup-db.sh >> /var/log/leetcord-backup.log 2>&1
+30 3 * * * /home/you/LeetCord/scripts/backup-db.sh >> /home/you/leetcord-backup.log 2>&1
 ```
+
+Your own crontab is enough. Docker creates the database file owned by root, but with
+mode `644`, and the script only ever reads it — so no `sudo` is needed. If you have
+tightened the file's permissions, run the job from root's crontab instead.
 
 Configure with environment variables if the defaults do not suit:
 
