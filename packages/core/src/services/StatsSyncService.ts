@@ -125,9 +125,35 @@ export class StatsSyncService {
       where: { verified: true },
     });
 
-    for (const link of links) {
+    // Users already recorded as complete cannot become newly complete again today, and
+    // re-checking them every 10 minutes until midnight was the bulk of the traffic.
+    const completedRows = await this.db.dailyCompletion.findMany({
+      where: { dailyProblemId: daily.id, completed: true },
+      select: { userLinkId: true },
+    });
+    const alreadyCompleted = new Set(completedRows.map((row) => row.userLinkId));
+    const pending = links.filter((link) => !alreadyCompleted.has(link.id));
+
+    if (pending.length === 0) {
+      return newlyCompleted;
+    }
+
+    // One request per ~25 users instead of one per user.
+    const completionByUsername = await this.leetCodeService.checkDailyCompletionForUsers(
+      pending.map((link) => link.leetcodeUsername),
+      daily.slug,
+      daily.date,
+    );
+
+    for (const link of pending) {
       try {
-        const { isNewCompletion } = await this.refreshDailyCompletionForLink(link, daily, 'worker');
+        const completed = completionByUsername.get(link.leetcodeUsername) ?? false;
+        const { isNewCompletion } = await this.persistDailyCompletion(
+          link,
+          daily,
+          completed,
+          'worker',
+        );
 
         if (isNewCompletion) {
           newlyCompleted.push({
@@ -146,6 +172,11 @@ export class StatsSyncService {
         );
       }
     }
+
+    logger.debug(
+      { total: links.length, polled: pending.length, skipped: alreadyCompleted.size },
+      'Refreshed daily completions',
+    );
 
     return newlyCompleted;
   }
@@ -278,8 +309,18 @@ export class StatsSyncService {
     const completed = await this.leetCodeService.checkDailyCompletion(
       link.leetcodeUsername,
       daily.slug,
+      daily.date,
     );
 
+    return this.persistDailyCompletion(link, daily, completed, source);
+  }
+
+  private async persistDailyCompletion(
+    link: UserLink,
+    daily: DailyProblem,
+    completed: boolean,
+    source: string,
+  ): Promise<{ completed: boolean; isNewCompletion: boolean }> {
     const existing = await this.db.dailyCompletion.findUnique({
       where: {
         userLinkId_dailyProblemId: {

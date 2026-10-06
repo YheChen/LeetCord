@@ -104,17 +104,24 @@ const AboutMeQueryDataSchema = z.object({
     .nullable()
 });
 
-const CompletionQueryDataSchema = z.object({
-  recentSubmissionList: z
-    .array(
-      z.object({
-        titleSlug: z.string().nullable().optional(),
-        statusDisplay: z.string().nullable().optional()
-      })
-    )
-    .nullable()
-    .optional()
+const SubmissionSchema = z.object({
+  titleSlug: z.string().nullable().optional(),
+  statusDisplay: z.string().nullable().optional(),
+  // LeetCode returns this as a string of Unix seconds, but tolerate a number too.
+  timestamp: z.union([z.string(), z.number()]).nullable().optional()
 });
+
+type Submission = z.infer<typeof SubmissionSchema>;
+
+const CompletionQueryDataSchema = z.object({
+  recentSubmissionList: z.array(SubmissionSchema).nullable().optional()
+});
+
+/** Batched responses are keyed by the alias used in the query: u0, u1, ... */
+const BatchCompletionQueryDataSchema = z.record(
+  z.string(),
+  z.array(SubmissionSchema).nullable().optional()
+);
 
 const PROFILE_QUERY = `
   query getUserProfile($username: String!) {
@@ -173,9 +180,77 @@ const RECENT_SUBMISSIONS_QUERY = `
     recentSubmissionList(username: $username, limit: $limit) {
       titleSlug
       statusDisplay
+      timestamp
     }
   }
 `;
+
+/** How many recent submissions to scan per user when looking for the daily. */
+const COMPLETION_SUBMISSION_LIMIT = 50;
+
+/**
+ * How many users to resolve per HTTP request. LeetCode's GraphQL accepts aliased
+ * fields, so one request can answer for many users; 30 aliases were verified to work,
+ * and 25 leaves headroom.
+ */
+const COMPLETION_BATCH_SIZE = 25;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Builds an aliased query resolving `count` users in a single request. Usernames are
+ * passed as GraphQL variables rather than interpolated into the query string.
+ */
+const buildBatchCompletionQuery = (count: number): string => {
+  const variableDefs = ['$limit: Int!'];
+  const fields: string[] = [];
+
+  for (let index = 0; index < count; index += 1) {
+    variableDefs.push(`$u${index}: String!`);
+    fields.push(
+      `    u${index}: recentSubmissionList(username: $u${index}, limit: $limit) { titleSlug statusDisplay timestamp }`
+    );
+  }
+
+  return `query batchRecentSubmissions(${variableDefs.join(', ')}) {\n${fields.join('\n')}\n  }`;
+};
+
+/**
+ * True only if the daily's slug was accepted within the UTC day the daily belongs to.
+ *
+ * The timestamp check is the point of this function. Matching on slug alone credited
+ * anyone who had solved that problem at any time inside their recent submissions, which
+ * inflated streaks and fired completion-feed posts for people who had not touched it.
+ */
+const wasAcceptedOnDay = (
+  submissions: Submission[],
+  dailySlug: string,
+  dayStartMs: number
+): boolean => {
+  const dayEndMs = dayStartMs + DAY_MS;
+
+  return submissions.some((submission) => {
+    if ((submission.titleSlug ?? '') !== dailySlug) {
+      return false;
+    }
+    if (!(submission.statusDisplay ?? '').toLowerCase().includes('accepted')) {
+      return false;
+    }
+
+    const raw = submission.timestamp;
+    if (raw === null || raw === undefined) {
+      return false;
+    }
+
+    const seconds = typeof raw === 'number' ? raw : Number.parseInt(raw, 10);
+    if (!Number.isFinite(seconds)) {
+      return false;
+    }
+
+    const submittedMs = seconds * 1000;
+    return submittedMs >= dayStartMs && submittedMs < dayEndMs;
+  });
+};
 
 const ensureOk = async (response: Response): Promise<Response> => {
   if (!response.ok) {
@@ -286,20 +361,83 @@ export class HttpLeetCodeClient implements LeetCodeClient {
     }
   }
 
-  async checkDailyCompletion(username: string, dailySlug: string): Promise<boolean> {
+  async checkDailyCompletion(
+    username: string,
+    dailySlug: string,
+    dailyDate: Date
+  ): Promise<boolean> {
+    return this.checkDailyCompletionForUser(username, dailySlug, dailyDate.getTime());
+  }
+
+  async checkDailyCompletionForUsers(
+    usernames: string[],
+    dailySlug: string,
+    dailyDate: Date
+  ): Promise<Map<string, boolean>> {
+    const dayStartMs = dailyDate.getTime();
+    const unique = [...new Set(usernames)];
+
+    // Default everyone to not-completed so the caller always gets a full result map,
+    // even for chunks that fail outright.
+    const results = new Map<string, boolean>(unique.map((username) => [username, false]));
+
+    for (let offset = 0; offset < unique.length; offset += COMPLETION_BATCH_SIZE) {
+      const chunk = unique.slice(offset, offset + COMPLETION_BATCH_SIZE);
+      const variables: Record<string, unknown> = { limit: COMPLETION_SUBMISSION_LIMIT };
+      chunk.forEach((username, index) => {
+        variables[`u${index}`] = username;
+      });
+
+      try {
+        const rawData = await this.executeGraphQL(
+          buildBatchCompletionQuery(chunk.length),
+          variables,
+          'checkDailyCompletionForUsers'
+        );
+        const data = BatchCompletionQueryDataSchema.parse(rawData);
+
+        chunk.forEach((username, index) => {
+          const submissions = data[`u${index}`] ?? [];
+          results.set(username, wasAcceptedOnDay(submissions, dailySlug, dayStartMs));
+        });
+      } catch (error) {
+        // A batched query is all-or-nothing: one unresolvable username would otherwise
+        // discard results for everyone else in the chunk. Fall back to one request each
+        // so a single bad account cannot blank out 24 good ones.
+        logger.warn(
+          {
+            err: error instanceof Error ? error.message : error,
+            chunkSize: chunk.length,
+            dailySlug
+          },
+          'Batched daily completion check failed; retrying this chunk individually'
+        );
+
+        for (const username of chunk) {
+          results.set(
+            username,
+            await this.checkDailyCompletionForUser(username, dailySlug, dayStartMs)
+          );
+        }
+      }
+    }
+
+    return results;
+  }
+
+  private async checkDailyCompletionForUser(
+    username: string,
+    dailySlug: string,
+    dayStartMs: number
+  ): Promise<boolean> {
     try {
       const rawData = await this.executeGraphQL(
         RECENT_SUBMISSIONS_QUERY,
-        { username, limit: 50 },
+        { username, limit: COMPLETION_SUBMISSION_LIMIT },
         'checkDailyCompletion'
       );
       const data = CompletionQueryDataSchema.parse(rawData);
-      const submissions = data.recentSubmissionList ?? [];
-      return submissions.some((submission) => {
-        const titleSlug = submission.titleSlug ?? '';
-        const statusDisplay = submission.statusDisplay ?? '';
-        return titleSlug === dailySlug && statusDisplay.toLowerCase().includes('accepted');
-      });
+      return wasAcceptedOnDay(data.recentSubmissionList ?? [], dailySlug, dayStartMs);
     } catch (error) {
       logger.warn(
         {

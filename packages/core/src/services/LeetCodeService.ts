@@ -34,15 +34,39 @@ export class LeetCodeService {
     }
   }
 
-  async checkDailyCompletion(username: string, dailySlug: string): Promise<boolean> {
+  async checkDailyCompletion(
+    username: string,
+    dailySlug: string,
+    dailyDate: Date
+  ): Promise<boolean> {
     try {
-      return await this.client.checkDailyCompletion(username, dailySlug);
+      return await this.client.checkDailyCompletion(username, dailySlug, dailyDate);
     } catch (error) {
       logger.warn(
         { err: error instanceof Error ? error.message : error, username, dailySlug },
         'Failed to check daily completion; treating as not completed'
       );
       return false;
+    }
+  }
+
+  async checkDailyCompletionForUsers(
+    usernames: string[],
+    dailySlug: string,
+    dailyDate: Date
+  ): Promise<Map<string, boolean>> {
+    try {
+      return await this.client.checkDailyCompletionForUsers(usernames, dailySlug, dailyDate);
+    } catch (error) {
+      logger.warn(
+        {
+          err: error instanceof Error ? error.message : error,
+          userCount: usernames.length,
+          dailySlug
+        },
+        'Failed to check daily completions; treating all as not completed'
+      );
+      return new Map(usernames.map((username) => [username, false]));
     }
   }
 
