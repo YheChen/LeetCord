@@ -1,11 +1,12 @@
-import { DailyProblem, PrismaClient, UserLink } from '@prisma/client';
 import {
-  WeeklyLeaderboardEntry,
-  WeeklyLeaderboardSnapshotPayload,
   createLogger,
   startOfWeekUtc,
   toDateOnly,
+  WeeklyLeaderboardEntry,
+  WeeklyLeaderboardSnapshotPayload,
 } from '@leetcord/shared';
+import { DailyProblem, PrismaClient, UserLink } from '@prisma/client';
+
 import { LeetCodeService } from './LeetCodeService';
 
 const logger = createLogger({ name: 'core-stats-sync-service' });
@@ -321,43 +322,28 @@ export class StatsSyncService {
     completed: boolean,
     source: string,
   ): Promise<{ completed: boolean; isNewCompletion: boolean }> {
-    const existing = await this.db.dailyCompletion.findUnique({
-      where: {
-        userLinkId_dailyProblemId: {
-          userLinkId: link.id,
-          dailyProblemId: daily.id,
-        },
-      },
-    });
-
+    const key = { userLinkId: link.id, dailyProblemId: daily.id };
     const detectedAt = new Date();
-    const isNewCompletion = completed && (!existing || !existing.completed);
 
-    await this.db.dailyCompletion.upsert({
-      where: {
-        userLinkId_dailyProblemId: {
-          userLinkId: link.id,
-          dailyProblemId: daily.id,
-        },
-      },
-      update: {
-        completed,
-        detectedAt,
-        source,
-      },
-      create: {
-        userLinkId: link.id,
-        dailyProblemId: daily.id,
-        completed,
-        detectedAt,
-        source,
-      },
+    // A stale poll or failed lookup must never undo a confirmed solve.
+    const existing = await this.db.dailyCompletion.upsert({
+      where: { userLinkId_dailyProblemId: key },
+      create: { ...key, completed: false, detectedAt, source },
+      update: {},
+      select: { completed: true },
     });
 
-    return {
-      completed,
-      isNewCompletion,
-    };
+    if (!completed || existing.completed) {
+      return { completed: existing.completed, isNewCompletion: false };
+    }
+
+    // The worker and /daily can race. Only the writer that flips false to true announces.
+    const { count } = await this.db.dailyCompletion.updateMany({
+      where: { ...key, completed: false },
+      data: { completed: true, detectedAt, source },
+    });
+
+    return { completed: true, isNewCompletion: count === 1 };
   }
 
   private async refreshTodayDailyProblemDeduped(): Promise<void> {
