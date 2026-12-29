@@ -503,3 +503,7 @@ Users can run `/me` and use the button on their own stats response to disable co
 - Keep this README in sync with user-facing feature and command changes.
 - Fastify is used for the HTTP API.
 - `node-cron` is used for scheduled worker jobs.
+
+### License
+
+Released under the [MIT License](LICENSE).
